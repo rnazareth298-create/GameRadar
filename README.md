@@ -1,53 +1,15 @@
-# GameRadar
+1. ¿Qué excepción viste al quitar el permiso INTERNET? ¿Por qué no capturarla en el ViewModel?
 
-App Android (Kotlin + Jetpack Compose) que muestra el catálogo de juegos gratuitos de PC y navegador de [FreeToGame](https://www.freetogame.com), permite filtrarlo por género y lanza una sincronización en segundo plano con WorkManager que solo se ejecuta con wifi y cargador conectado.
+Aparece un java.lang.SecurityException: Permission denied (missing INTERNET permission?) en el hilo OkHttp Dispatcher, provocado por ErrnoException: android_getaddrinfo failed: EPERM (Operation not permitted), lo que cierra la app. No conviene capturarla porque es un fallo de código, no de red: el usuario no puede solucionarlo encendiendo el wifi ni dándole a "Reintentar", ya que va a fallar siempre. Si la capturáramos para mostrar un aviso de "Sin conexión", ocultaríamos el problema real y despistaríamos al usuario. Es preferible que la app falle en desarrollo para que el programador se dé cuenta y añada el permiso en el Manifest.
 
-Datos de FreeToGame.com.
+2. Si el servidor renombrase short_description como summary, ¿qué archivos tocarías y por qué la pantalla seguiría intacta?
 
-## Estructura
+Únicamente habría que modificar data/JuegoDto.kt, cambiando la anotación @SerialName("short_description") por @SerialName("summary"). Como la variable en Kotlin sigue llamándose shortDescription, no hace falta tocar ni JuegoMapper.kt. La UI ni se entera del cambio porque trabaja directamente con el modelo de dominio Juego (propiedad resumen), que es independiente de la estructura del JSON. El DTO y el mapper actúan de barrera frente a los cambios de la API.
 
-```
-com.pmdm.gameradar
-├── data     JuegoDto, ApiService, AppContainer, JuegoMapper, JuegosRepository
-├── domain   Juego
-├── ui       JuegosScreen, JuegoCard, JuegosViewModel (+ JuegosState)
-└── work     SincronizacionWorker, encolarSincronizacion()
-```
+3. ¿Por qué el trabajo se queda en ENQUEUED con la wifi apagada y quién decide cuándo ejecutarlo?
 
-- **Red:** Retrofit 3 + kotlinx.serialization (`ignoreUnknownKeys = true`).
-- **Dominio:** `Juego` no conoce el JSON; el mapper limpia espacios y extrae el año de `release_date`.
-- **UI:** el ViewModel convierte `IOException` y `HttpException` en estados `Loading / Success / Error`. Ningún archivo de `ui` usa `JuegoDto`.
-- **Fondo:** `OneTimeWorkRequest` con `NetworkType.UNMETERED` y `setRequiresCharging(true)`.
+Se queda en ENQUEUED porque la tarea exige NetworkType.UNMETERED (una red no medida, es decir, wifi) y WorkManager no la inicia hasta que se cumpla esa condición. El control lo tiene el propio sistema operativo: WorkManager (apoyándose en el JobScheduler de Android) monitoriza el estado de la red y de la batería; en cuanto se dan todas las condiciones, pasa la tarea a RUNNING automáticamente, aunque la app no esté abierta y sin que el usuario tenga que hacer nada.
 
-## Exploración de la API (Parte 0)
+4. ¿Por qué retry() ante IOException y failure() ante HttpException?
 
-| Petición | Resultado |
-|---|---|
-| `/api/games` | Lista de unos 419 juegos |
-| `/api/games?category=shooter` | Unos 122 juegos, solo shooters |
-| `/api/games?category=zzz` | **HTTP 404** con cuerpo `{"status":0,"status_message":"No category found, please check the correct parameters."}` |
-
-## Resultados de las pruebas
-
-- Logcat (`GameRadar`): `Recibidos 419 juegos`.
-- Sincronización (`GameRadarSync`): sin cargador el trabajo se queda en `ENQUEUED`; al conectar el cargador (AC) en el emulador arranca solo y registra `Sincronizados 419 juegos`.
-- Experimento `@GET("gamez")`: en la API actual `/api/gamez` no devuelve un error HTTP, sino **200 con una página HTML**, así que la app falla al parsear (excepción de serialización) en lugar de entrar por `HttpException`. Para recorrer la rama `HttpException` sirve pulsar una categoría inexistente (`?category=zzz` → 404 → "El servidor respondió 404").
-- Experimento `@SerialName("resumen")`: la app se cierra con `MissingFieldException`, porque el ViewModel solo captura `IOException` y `HttpException`.
-
-## Preguntas de comprensión
-
-**1. ¿Qué excepción viste al quitar el permiso INTERNET? ¿Por qué no capturarla en el ViewModel?**
-
-Se ve `java.lang.SecurityException: Permission denied (missing INTERNET permission?)`, causada por `ErrnoException: android_getaddrinfo failed: EPERM (Operation not permitted)`, en el hilo `OkHttp Dispatcher`. La app se cierra (FATAL EXCEPTION). Es un error de programación, no de conectividad: el usuario no puede hacer nada para arreglarlo (ni activando la wifi ni pulsando "Reintentar") y fallaría siempre. Si el ViewModel lo capturase y mostrase "Sin conexión", escondería el fallo y engañaría al usuario. Es mejor que la app se cierre durante el desarrollo, para que el programador lo detecte y añada el permiso al manifiesto.
-
-**2. Si el servidor renombrase `short_description` como `summary`, ¿qué archivos tocarías y por qué la pantalla seguiría intacta?**
-
-Solo `data/JuegoDto.kt`: cambiar `@SerialName("short_description")` por `@SerialName("summary")`. Como la propiedad Kotlin se sigue llamando `shortDescription`, ni siquiera `JuegoMapper.kt` necesita cambios. La pantalla no se entera porque solo trabaja con el modelo de dominio `Juego` (campo `resumen`), que no depende del formato del JSON. El DTO y el mapper aíslan a la UI de los cambios del servidor.
-
-**3. ¿Por qué el trabajo se queda en ENQUEUED con la wifi apagada y quién decide cuándo ejecutarlo?**
-
-Porque la petición tiene la restricción `NetworkType.UNMETERED` (red no medida, es decir, wifi) y, mientras no se cumpla, WorkManager no lo arranca. Lo decide el sistema: WorkManager (por debajo, JobScheduler de Android) vigila el estado de la red y de la carga, y en cuanto se cumplen todas las restricciones lo pasa a `RUNNING` por su cuenta, sin que el usuario vuelva a pulsar nada y aunque la app esté cerrada.
-
-**4. ¿Por qué `retry()` ante `IOException` y `failure()` ante `HttpException`?**
-
-Un `IOException` suele ser pasajero (se ha caído la red o hay mala cobertura), así que repetir más tarde probablemente funcione; `retry()` le pide a WorkManager que lo reintente con espera progresiva (backoff). Un `HttpException` significa que el servidor sí respondió, pero con un código de error (404, 400...). Repetir exactamente la misma petición dará el mismo resultado, así que reintentar solo provocaría un bucle de reintentos inútiles que gasta batería y datos. Por eso se marca como `failure()`.
+Una IOException normalmente indica un problema temporal (se fue la conexión, hay poca cobertura...), así que es muy probable que funcione al intentarlo más tarde. Con retry(), WorkManager vuelve a programar la petición con un tiempo de espera progresivo (backoff). En cambio, una HttpException significa que el servidor sí ha contestado, pero devolviendo un código de error (como un 404 o 400). Volver a lanzar la misma petición dará el mismo error, provocando reintentos absurdos que solo consumen batería y datos. Por eso se devuelve failure().
